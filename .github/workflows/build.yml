@@ -1,8 +1,131 @@
-      - name: Build ROM with SGDK 2.11
+name: Build Genesis ROM
+
+# Builds a Sega Genesis (SGDK 2.11) ROM.
+#  1. Finds the newest .zip in the repo that contains C sources (newest = latest git commit).
+#  2. If there is no such zip, builds the sources sitting directly in the repo instead.
+# Run it by hand with "Run workflow" and optionally give the path of a specific zip.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Optional: path of a specific zip to build (empty = newest source zip)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: genesis-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Compile with SGDK 2.11
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository (full history for commit dates)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Pick the source to build
+        id: src
+        shell: bash
+        env:
+          FORCED_ZIP: ${{ github.event.inputs.zip_path }}
         run: |
-          # the SGDK container runs as a different user than the runner,
-          # so the project folder must be writable by everyone
-          chmod -R a+rwX "${{ steps.unpack.outputs.root }}"
+          set -euo pipefail
+
+          # (no grep -q: an early exit would SIGPIPE unzip and fail under pipefail)
+          has_c() { unzip -Z1 "$1" 2>/dev/null | grep -Ei '\.c$' >/dev/null; }
+
+          zip=""
+          if [ -n "${FORCED_ZIP:-}" ]; then
+            [ -f "$FORCED_ZIP" ] || { echo "::error::$FORCED_ZIP not found"; exit 1; }
+            has_c "$FORCED_ZIP" || { echo "::error::$FORCED_ZIP contains no C sources"; exit 1; }
+            zip="$FORCED_ZIP"
+          else
+            # newest commit first, ties broken by path
+            while IFS=$'\t' read -r ts path; do
+              [ -f "$path" ] || continue
+              if has_c "$path"; then zip="$path"; break; fi
+              echo "Skipping $path (no C sources inside)"
+            done < <(
+              git ls-files -z '*.zip' | xargs -0 -r -I{} sh -c \
+                'printf "%s\t%s\n" "$(git log -1 --format=%ct -- "{}")" "{}"' \
+              | sort -t$'\t' -k1,1nr -k2,2r
+            )
+          fi
+
+          root=""
+          if [ -n "$zip" ]; then
+            echo "Building zip: $zip"
+            rm -rf project && mkdir project
+            unzip -q "$zip" -d project
+            rm -rf project/__MACOSX
+            for d in project project/*/ project/*/*/; do
+              d="${d%/}"
+              [ -d "$d" ] || continue
+              if ls "$d"/src/*.c >/dev/null 2>&1 || ls "$d"/*.c >/dev/null 2>&1; then root="$d"; break; fi
+            done
+            name="$(basename "$zip" .zip)"
+          elif ls src/*.c >/dev/null 2>&1; then
+            echo "No source zip found, building the sources in the repository root"
+            root="."
+            name="$(basename "$GITHUB_REPOSITORY")"
+          fi
+
+          [ -n "$root" ] || { echo "::error::No Genesis sources found (no source zip and no src/*.c in the repo)"; exit 1; }
+
+          # projects without a Makefile get the standard SGDK one
+          if [ ! -f "$root/Makefile" ] && [ ! -f "$root/makefile" ]; then
+            printf 'GDK ?= $(SGDK)\ninclude $(GDK)/makefile.gen\n' > "$root/Makefile"
+          fi
+
+          echo "Project root: $root"
+          ls -la "$root"
+          echo "root=$root" >> "$GITHUB_OUTPUT"
+          echo "name=$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_')" >> "$GITHUB_OUTPUT"
+
+      - name: Build ROM with SGDK 2.11
+        shell: bash
+        env:
+          ROOT: ${{ steps.src.outputs.root }}
+        run: |
+          # the SGDK container runs as another user, so the folder must be world-writable
+          chmod -R a+rwX "$ROOT"
           docker run --rm \
-            -v "$PWD/${{ steps.unpack.outputs.root }}:/m68k" \
-            registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw
+            -v "$PWD/$ROOT:/m68k" \
+            registry.gitlab.com/doragasu/docker-sgdk:v2.11-mw 2>&1 | tee build.log
+
+      - name: Verify ROM was created
+        shell: bash
+        env:
+          ROOT: ${{ steps.src.outputs.root }}
+        run: |
+          test -s "$ROOT/out/rom.bin"
+          ls -lh "$ROOT/out/rom.bin"
+          file "$ROOT/out/rom.bin"
+
+      - name: Upload Genesis ROM
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.src.outputs.name }}-rom
+          path: ${{ steps.src.outputs.root }}/out/rom.bin
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
